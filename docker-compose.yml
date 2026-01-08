@@ -1,0 +1,179 @@
+version: "3"
+
+services:
+  # =====================
+  # HDFS (Hadoop 3.2.1)
+  # =====================
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    restart: always
+    environment:
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - CLUSTER_NAME=termproject
+      - CORE_CONF_hadoop_proxyuser_root_hosts=*
+      - CORE_CONF_hadoop_proxyuser_root_groups=*
+      - CORE_CONF_hadoop_proxyuser_hive_hosts=*
+      - CORE_CONF_hadoop_proxyuser_hive_groups=*
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - namenode:/hadoop/dfs/name
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    restart: always
+    environment:
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - CLUSTER_NAME=termproject
+      - SERVICE_PRECONDITION=namenode:9870
+      - CORE_CONF_hadoop_proxyuser_root_hosts=*
+      - CORE_CONF_hadoop_proxyuser_root_groups=*
+      - CORE_CONF_hadoop_proxyuser_hive_hosts=*
+      - CORE_CONF_hadoop_proxyuser_hive_groups=*
+    depends_on:
+      namenode:
+        condition: service_healthy
+    volumes:
+      - datanode:/hadoop/dfs/data
+    ports:
+      - "9864:9864"
+
+  # =====================
+  # Hive (2.3.2) & Metastore DB
+  # =====================
+  hive-metastore-db:
+    image: postgres:9.6
+    container_name: hive-metastore-db
+    restart: always
+    environment:
+      POSTGRES_DB: metastore
+      POSTGRES_USER: hive
+      POSTGRES_PASSWORD: hivepassword
+    volumes:
+      - hive-db:/var/lib/postgresql/data
+
+  hive-metastore:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-metastore
+    restart: always
+    command: /opt/hive/bin/hive --service metastore
+    depends_on:
+      - namenode
+      - datanode
+      - hive-metastore-db
+    ports:
+      - "9083:9083"
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870 datanode:9864 hive-metastore-db:5432
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HIVE_SITE_CONF_javax_jdo_option_ConnectionURL=jdbc:postgresql://hive-metastore-db:5432/metastore
+      - HIVE_SITE_CONF_javax_jdo_option_ConnectionDriverName=org.postgresql.Driver
+      - HIVE_SITE_CONF_javax_jdo_option_ConnectionUserName=hive
+      - HIVE_SITE_CONF_javax_jdo_option_ConnectionPassword=hivepassword
+      - HIVE_SITE_CONF_datanucleus_autoCreateSchema=false
+      - HIVE_SITE_CONF_hive_metastore_uris=thrift://hive-metastore:9083
+      - CORE_CONF_hadoop_proxyuser_root_hosts=*
+      - CORE_CONF_hadoop_proxyuser_root_groups=*
+      - CORE_CONF_hadoop_proxyuser_hive_hosts=*
+      - CORE_CONF_hadoop_proxyuser_hive_groups=*
+
+  hive-server:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-server
+    restart: always
+    depends_on:
+      - hive-metastore
+    ports:
+      - "10000:10000"
+    command: /opt/hive/bin/hiveserver2
+    environment:
+      - SERVICE_PRECONDITION=hive-metastore:9083
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:9000
+      - HIVE_SITE_CONF_hive_metastore_uris=thrift://hive-metastore:9083
+      - CORE_CONF_hadoop_proxyuser_root_hosts=*
+      - CORE_CONF_hadoop_proxyuser_root_groups=*
+      - CORE_CONF_hadoop_proxyuser_hive_hosts=*
+      - CORE_CONF_hadoop_proxyuser_hive_groups=*
+
+  # =====================
+  # Kafka & Zookeeper
+  # =====================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    hostname: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # DÜZELTİLEN KISIM: 29092 artık içerisi (Flink), 9092 dışarısı (Producer) için.
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  # =====================
+  # Spark (Apache Official Image)
+  # =====================
+  spark:
+    image: apache/spark:3.5.0
+    container_name: spark
+    ports:
+      - "4040:4040"
+      - "8080:8080"
+    depends_on:
+      namenode:
+        condition: service_healthy
+      hive-metastore:
+        condition: service_started
+    environment:
+      - SPARK_HIVE_METASTORE_URIS=thrift://hive-metastore:9083
+    command: /bin/bash -c "/opt/spark/sbin/start-master.sh && sleep infinity"
+
+  # =====================
+  # Flink (1.18.1)
+  # =====================
+  flink-jobmanager:
+    image: flink:1.18.1-java11
+    container_name: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=flink-jobmanager
+
+  flink-taskmanager:
+    image: flink:1.18.1-java11
+    container_name: flink-taskmanager
+    command: taskmanager
+    depends_on:
+      - flink-jobmanager
+    environment:
+      - JOB_MANAGER_RPC_ADDRESS=flink-jobmanager
+      - TASK_MANAGER_NUMBER_OF_TASK_SLOTS=2
+
+volumes:
+  namenode:
+  datanode:
+  hive-db:
